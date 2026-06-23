@@ -700,31 +700,86 @@ impl MessageList {
     /// Content is anchored to the bottom — empty space is at the top, not below.
     pub fn render(&self, frame: &mut Frame, area: Rect) {
         let mut lines = self.build_lines();
-        #[allow(clippy::cast_possible_truncation)] // line count bounded by terminal height
-        let total = lines.len() as u16;
         let visible = area.height;
 
+        // Count VISUAL rows after word-wrapping at this width (mirrors
+        // Wrap{trim:false}), not logical lines — otherwise the bottom-anchor
+        // scroll math under-counts whenever a line wraps and the newest rows
+        // fall below the viewport. Saturating so a huge history can't overflow.
+        let content_rows: u16 = lines
+            .iter()
+            .map(|l| Self::wrapped_rows(l, area.width))
+            .fold(0u16, u16::saturating_add);
+
         // Pad the top with empty lines so content anchors to the bottom
-        if total < visible {
-            let pad = (visible - total) as usize;
+        if content_rows < visible {
+            let pad = (visible - content_rows) as usize;
             let mut padded = vec![Line::from(""); pad];
             padded.append(&mut lines);
             lines = padded;
         }
 
-        #[allow(clippy::cast_possible_truncation)]
-        let total = lines.len() as u16;
-        let scroll = if total > visible {
-            (total - visible).saturating_sub(self.scroll_offset)
-        } else {
-            0
-        };
+        let total = content_rows.max(visible);
+        let scroll = total.saturating_sub(visible).saturating_sub(self.scroll_offset);
 
         let paragraph = Paragraph::new(lines)
             .wrap(Wrap { trim: false })
             .scroll((scroll, 0));
 
         frame.render_widget(paragraph, area);
+    }
+
+    /// Number of terminal rows a single logical `line` occupies when rendered
+    /// with `Wrap { trim: false }` at `width` columns.
+    ///
+    /// Greedy word-wrap: whole words drop to the next row when they would
+    /// overflow; a word wider than the pane is hard-split. Column width is
+    /// approximated as one cell per `char` — exact for ASCII, and only slightly
+    /// off for wide/zero-width glyphs (CJK, some emoji).
+    fn wrapped_rows(line: &Line, width: u16) -> u16 {
+        let width = width.max(1) as usize;
+        let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+        if text.is_empty() {
+            return 1; // a blank line still occupies one row
+        }
+
+        // Alternating runs of non-whitespace (words) and whitespace, both kept
+        // because trim: false preserves whitespace.
+        let mut runs: Vec<String> = Vec::new();
+        let mut cur = String::new();
+        let mut cur_ws: Option<bool> = None;
+        for ch in text.chars() {
+            let ws = ch.is_whitespace();
+            if cur_ws.is_some_and(|p| p != ws) {
+                runs.push(std::mem::take(&mut cur));
+            }
+            cur.push(ch);
+            cur_ws = Some(ws);
+        }
+        if !cur.is_empty() {
+            runs.push(cur);
+        }
+
+        let mut rows: u16 = 1;
+        let mut col = 0usize;
+        for run in &runs {
+            let w = run.chars().count();
+            if w > width {
+                for _ in 0..w {
+                    if col >= width {
+                        rows = rows.saturating_add(1);
+                        col = 0;
+                    }
+                    col += 1;
+                }
+            } else if col + w > width {
+                rows = rows.saturating_add(1);
+                col = w;
+            } else {
+                col += w;
+            }
+        }
+        rows
     }
 }
 
